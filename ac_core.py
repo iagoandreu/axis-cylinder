@@ -68,7 +68,7 @@ CMD_NAME = 'Cylinder from Axis'
 CM = 10.0          # internal cm -> mm
 MM = 0.1           # mm -> internal cm
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 
 # key, label - appended only, the saved dirMode is an index into this
 DIRECTION_MODES = [
@@ -89,6 +89,13 @@ AXIS_MODES = ('entity', 'cylface', 'cylfit')
 # the cylinder fit is pure Python in the dialog's event loop; past this many
 # vertices it is subsampled for the fit (not for the extent along the axis)
 MAX_FIT_POINTS = 4000
+
+# an axis with no extent of its own takes the middle of where it runs through
+# its component's bodies: faces within RAY_TOL of it count (so a hole it threads
+# does), and hits further apart than RAY_GAP along it are separate runs
+RAY_TOL = 0.5      # cm
+RAY_GAP = 0.3      # cm
+RAY_FAR = 1000.0   # cm, where the rays start
 
 DEFAULTS = {
     'diameter': 4.0,          # mm
@@ -153,7 +160,107 @@ def _vec(t):
 
 
 def selected(sel_input):
-    return [sel_input.selection(i).entity for i in range(sel_input.selectionCount)]
+    """The selection, every entity as seen from the root - so whatever is read off
+    it is a WORLD coordinate, where it is on screen right now."""
+    return [in_world(sel_input.selection(i).entity)
+            for i in range(sel_input.selectionCount)]
+
+
+def owner_component(ent):
+    """The component a native entity lives in, or None."""
+    for cast in (adsk.fusion.BRepFace, adsk.fusion.BRepEdge,
+                 adsk.fusion.BRepVertex):
+        c = cast.cast(ent)
+        if c:
+            return c.body.parentComponent
+    for cast in (adsk.fusion.SketchPoint, adsk.fusion.SketchLine):
+        c = cast.cast(ent)
+        if c:
+            return c.parentSketch.parentComponent
+    for cast in (adsk.fusion.ConstructionPoint, adsk.fusion.ConstructionAxis,
+                 adsk.fusion.ConstructionPlane):
+        c = cast.cast(ent)
+        if c:
+            return c.component
+    return None
+
+
+def in_world(ent):
+    """`ent` in the root's assembly context.
+
+    A proxy (anything picked inside a sub-component from the root) already reads
+    in world coordinates. A native entity reads in its OWN component's space,
+    which is the world only for the root - so it is wrapped in the occurrence it
+    is shown through: the active one if that is it, else its first occurrence.
+    """
+    if ent is None or getattr(ent, 'assemblyContext', None) is not None:
+        return ent
+    comp = owner_component(ent)
+    if comp is None:
+        return ent
+    des = comp.parentDesign
+    if comp == des.rootComponent:
+        return ent
+    occ = des.activeOccurrence
+    if occ is None or occ.component != comp:
+        occs = des.rootComponent.allOccurrencesByComponent(comp)
+        occ = occs.item(0) if occs.count else None
+    return ent.createForAssemblyContext(occ) if occ else ent
+
+
+def world_matrix(ent):
+    """Component space -> world for an entity in the root's context. The proxy's
+    occurrence transform2 is the full path to the root (checked live, nested)."""
+    ctx = getattr(ent, 'assemblyContext', None)
+    return (ctx.transform2 if ctx is not None
+            else adsk.core.Matrix3D.create())
+
+
+def native(ent):
+    n = getattr(ent, 'nativeObject', None)
+    return n if n is not None else ent
+
+
+def face_point_normal(face, c=None):
+    """(point, normal) in WORLD space where `face` is nearest-by-parameter to the
+    world point c (its pointOnFace if None), or None.
+
+    Through a proxy most reads are world, but the face's EVALUATOR is not: on a
+    moved occurrence it gave points on neither the moved nor the unmoved face. So
+    evaluate on the native face in its own space and carry the result out.
+    """
+    m = world_matrix(face)
+    inv = m.copy()
+    inv.invert()
+    nf = native(face)
+    q = nf.pointOnFace if c is None else _pt(c)
+    if c is not None:
+        q.transformBy(inv)
+    ev = nf.evaluator
+    ok, prm = ev.getParameterAtPoint(q)
+    if not ok:
+        return None
+    ok, p = ev.getPointAtParameter(prm)
+    ok2, n = ev.getNormalAtParameter(prm)
+    if not (ok and ok2):
+        return None
+    if nf.isParamReversed:
+        n.scaleBy(-1.0)
+    p.transformBy(m)
+    n.transformBy(m)
+    return _v(p), ac_fit.unit(_v(n))
+
+
+def seen_like(ent, ref):
+    """An entity a definition handed back (native, in `ref`'s component) put in
+    the same assembly context as `ref`, then in the world."""
+    ctx = getattr(ref, 'assemblyContext', None)
+    if ctx is not None and getattr(ent, 'assemblyContext', None) is None:
+        try:
+            return ent.createForAssemblyContext(ctx)
+        except Exception:
+            log(traceback.format_exc())
+    return in_world(ent)
 
 
 def face_mesh(face):
@@ -225,14 +332,9 @@ def fitted_plane(faces):
     # way the surface faces, rather than whichever way the eigenvector came out
     hint = None
     try:
-        f0 = faces[0]
-        ok, param = f0.evaluator.getParameterAtPoint(f0.pointOnFace)
-        if ok:
-            ok2, nrm = f0.evaluator.getNormalAtParameter(param)
-            if ok2:
-                hint = _v(nrm)
-                if f0.isParamReversed:
-                    hint = ac_fit.scale(hint, -1.0)
+        pn = face_point_normal(faces[0])
+        if pn:
+            hint = pn[1]
     except Exception:
         pass
     return ac_fit.fit_plane(pts, w, hint_normal=hint)
@@ -320,19 +422,34 @@ def axis_midpoint(ent):
 
     ax = adsk.fusion.ConstructionAxis.cast(ent)
     if ax:
-        # an axis built from an edge or a round face has a real extent to take the
-        # middle of; any other construction axis is infinite
+        # an axis built from two points, an edge or a round face has a real extent
+        # to take the middle of; any other construction axis is infinite. What a
+        # definition hands back is native, so it goes through seen_like first.
         try:
             defn = ax.definition
+            by_pts = adsk.fusion.ConstructionAxisTwoPointDefinition.cast(defn)
+            if by_pts:
+                a, _w = origin_from_entity(seen_like(by_pts.pointEntityOne, ax), False)
+                b, _w = origin_from_entity(seen_like(by_pts.pointEntityTwo, ax), False)
+                return _midpoint(a, b), 'the midpoint of the axis\'s two points'
             by_edge = adsk.fusion.ConstructionAxisEdgeDefinition.cast(defn)
             if by_edge:
-                return axis_midpoint(by_edge.edgeEntity)
+                return axis_midpoint(seen_like(by_edge.edgeEntity, ax))
             by_face = adsk.fusion.ConstructionAxisCircularFaceDefinition.cast(defn)
             if by_face:
-                return axis_midpoint(by_face.circularFace)
+                return axis_midpoint(seen_like(by_face.circularFace, ax))
         except Exception:
             log(traceback.format_exc())
-        return (_v(ax.geometry.origin),
+        mid = through_own_bodies(ax)
+        if mid is not None:
+            p, body = mid
+            q = _pt(p)
+            q.transformBy(world_matrix(ax))
+            return (_v(q), 'the middle of where the axis runs through %s'
+                    % body)
+        o = native(ax).geometry.origin
+        o.transformBy(world_matrix(ax))
+        return (_v(o),
                 'a point on the construction axis - it is infinite, so there is '
                 'no midpoint; pick an origin if this is not the one')
 
@@ -349,14 +466,61 @@ def axis_midpoint(ent):
     raise ac_fit.FitError('nothing in that selection carries a direction')
 
 
+def through_own_bodies(ax):
+    """(point, body name) in the axis's COMPONENT space: the middle of the run of
+    its own component's bodies the axis passes through - or near, so a hole the
+    axis threads counts - nearest the axis's origin. None if it meets none.
+
+    For an axis with no extent of its own: one Fusion copied as a fixed line
+    when the component was mirrored has lost its two points, and its origin is
+    wherever the copy put it (5.8 mm along D01 from the hole, on a distal femur
+    plate).
+    """
+    nat = native(ax)
+    comp = nat.component
+    ln = nat.geometry
+    o = _v(ln.origin)
+    d = ac_fit.unit(_v(ln.direction))
+    hits = []
+    for s in (1.0, -1.0):
+        pts = adsk.core.ObjectCollection.create()
+        found = comp.findBRepUsingRay(
+            _pt(ac_fit.add(o, ac_fit.scale(d, -s * RAY_FAR))),
+            _vec(ac_fit.scale(d, s)), adsk.fusion.BRepEntityTypes.BRepFaceEntityType,
+            RAY_TOL, False, pts)
+        for i in range(found.count):
+            f = adsk.fusion.BRepFace.cast(found.item(i))
+            if (f and f.assemblyContext is None
+                    and f.body.parentComponent == comp):
+                t = ac_fit.dot(ac_fit.sub(_v(pts.item(i)), o), d)
+                hits.append((t, f.body))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: h[0])
+
+    def solid_between(a, b):
+        p = _pt(ac_fit.add(o, ac_fit.scale(d, 0.5 * (a[0] + b[0]))))
+        return any(body.pointContainment(p)
+                   == adsk.fusion.PointContainment.PointInsidePointContainment
+                   for body in {id(a[1]): a[1], id(b[1]): b[1]}.values())
+
+    # one run = hits closer than RAY_GAP (the faces round a hole it threads) or
+    # with material between them (straight through a solid)
+    runs = [[hits[0]]]
+    for h in hits[1:]:
+        prev = runs[-1][-1]
+        if h[0] - prev[0] > RAY_GAP and not solid_between(prev, h):
+            runs.append([])
+        runs[-1].append(h)
+    run = min(runs, key=lambda r: min(abs(t) for t, _b in r))
+    t = 0.5 * (run[0][0] + run[-1][0])
+    return ac_fit.add(o, ac_fit.scale(d, t)), run[0][1].name
+
+
 def _drop_onto(face, c):
     """The point of `face` nearest-by-parameter to c, or None."""
-    ok, param = face.evaluator.getParameterAtPoint(_pt(c))
-    if ok:
-        ok2, p = face.evaluator.getPointAtParameter(param)
-        if ok2:
-            return _v(p)
-    return None
+    pn = face_point_normal(face, c)
+    return pn[0] if pn else None
 
 
 def surface_centre(faces, on_surface=True):
@@ -418,7 +582,11 @@ def direction_from_entity(ent):
 
     ax = adsk.fusion.ConstructionAxis.cast(ent)
     if ax:
-        return ac_fit.unit(_v(ax.geometry.direction)), 'the construction axis'
+        # through a proxy the axis ORIGIN reads in world space but its DIRECTION
+        # stays in the component's own (checked live) - so carry it out by hand
+        d = native(ax).geometry.direction
+        d.transformBy(world_matrix(ax))
+        return ac_fit.unit(_v(d)), 'the construction axis'
 
     sl = adsk.fusion.SketchLine.cast(ent)
     if sl:
@@ -440,17 +608,16 @@ def origin_from_entity(ent, on_surface=True):
         if c is None:
             raise ac_fit.FitError('Fusion did not return a centroid for that face')
         what = 'the centre of gravity of the surface'
+        c = _v(c)
         if on_surface:
-            ok, param = face.evaluator.getParameterAtPoint(c)
-            if ok:
-                ok2, p = face.evaluator.getPointAtParameter(param)
-                if ok2 and not p.isEqualTo(c):
-                    moved = c.distanceTo(p) * CM
-                    if moved > 1.0e-6:
-                        what = ('the centre of gravity of the surface, dropped '
-                                '%.3f mm onto it' % moved)
-                    c = p
-        return _v(c), what
+            p = _drop_onto(face, c)
+            if p is not None:
+                moved = ac_fit.length(ac_fit.sub(p, c)) * CM
+                if moved > 1.0e-6:
+                    what = ('the centre of gravity of the surface, dropped '
+                            '%.3f mm onto it' % moved)
+                c = p
+        return c, what
 
     v = adsk.fusion.BRepVertex.cast(ent)
     if v:
@@ -507,14 +674,49 @@ def _add_body(comp, tmp, name):
     return body
 
 
-def build_cylinder(comp, p0, p1, radius_cm, name):
-    """A solid cylinder body, from the two end points and the radius."""
+def to_local(p, occ):
+    """A world point in the space of the component `occ` shows (root if None)."""
+    if occ is None:
+        return p
+    m = occ.transform2.copy()
+    m.invert()
+    q = _pt(p)
+    q.transformBy(m)
+    return _v(q)
+
+
+def build_cylinder(comp, p0, p1, radius_cm, name, occ=None):
+    """A solid cylinder body, from the two WORLD end points and the radius.
+
+    A body is stored in its component's own space, so the ends are converted
+    through the occurrence first: the cylinder lands where the axis is on screen
+    now, and keeps no link to the entity it was read off.
+
+    A component dragged in a parametric design and not yet captured snaps back
+    to its timeline position as soon as a feature is added - and so does
+    snapshots.add(), which reverted rather than captured when tried live. So the
+    uncaptured positions are noted first and put back afterwards: the plate stays
+    where you left it, the cylinder lands where the axis was, and Capture
+    Position is still yours to press.
+    """
+    des = comp.parentDesign
+    moved = []
+    if (des.designType == adsk.fusion.DesignTypes.ParametricDesignType
+            and des.snapshots.hasPendingSnapshot):
+        # native occurrences of every component: each transform relative to its
+        # parent, so nested moves are put back too
+        moved = [(o, o.transform2.copy()) for c in des.allComponents
+                 for o in c.occurrences]
     tmp = adsk.fusion.TemporaryBRepManager.get().createCylinderOrCone(
-        _pt(p0), radius_cm, _pt(p1), radius_cm)
+        _pt(to_local(p0, occ)), radius_cm, _pt(to_local(p1, occ)), radius_cm)
     if tmp is None:
         raise ac_fit.FitError('Fusion would not build a cylinder from those ends '
                               '- check the length and diameter are not zero')
-    return _add_body(comp, tmp, name)
+    body = _add_body(comp, tmp, name)
+    for o, m in moved:
+        if not o.transform2.isEqualTo(m):
+            o.transform2 = m
+    return body
 
 
 def resolve(inputs):
@@ -814,28 +1016,13 @@ def settings_from(inputs):
     }
 
 
-def target_component(app, entity):
-    """Build into the component the selection belongs to, not always the root."""
-    try:
-        des = adsk.fusion.Design.cast(app.activeProduct)
-        ent = entity
-        for cast in (adsk.fusion.BRepFace, adsk.fusion.BRepEdge,
-                     adsk.fusion.BRepVertex):
-            c = cast.cast(ent)
-            if c:
-                return c.body.parentComponent
-        for cast in (adsk.fusion.SketchPoint, adsk.fusion.SketchLine):
-            c = cast.cast(ent)
-            if c:
-                return c.parentSketch.parentComponent
-        for cast in (adsk.fusion.ConstructionPoint, adsk.fusion.ConstructionAxis,
-                     adsk.fusion.ConstructionPlane):
-            c = cast.cast(ent)
-            if c:
-                return c.component
-        return des.rootComponent
-    except Exception:
-        return adsk.fusion.Design.cast(app.activeProduct).rootComponent
+def target_component(app):
+    """(component, occurrence): the ACTIVE component, root unless you activated
+    another. Not the component of the selection - a body there would follow that
+    component's occurrence about, and the cylinder is meant to stay where the
+    axis was when it was made."""
+    des = adsk.fusion.Design.cast(app.activeProduct)
+    return des.activeComponent, des.activeOccurrence
 
 
 def on_preview(app, inputs, args):
@@ -848,17 +1035,18 @@ def on_preview(app, inputs, args):
         r = resolve(inputs)
     except Exception:
         return
-    comp = target_component(app, r['entity'])
-    build_cylinder(comp, r['p0'], r['p1'], r['radius_cm'], body_name(r))
+    comp, occ = target_component(app)
+    build_cylinder(comp, r['p0'], r['p1'], r['radius_cm'], body_name(r), occ)
 
 
 def on_execute(app, ui, inputs):
     r = resolve(inputs)
     save_settings(settings_from(inputs))
-    comp = target_component(app, r['entity'])
-    body = build_cylinder(comp, r['p0'], r['p1'], r['radius_cm'], body_name(r))
-    log('%s  %s  origin %.4f %.4f %.4f  dir %.4f %.4f %.4f'
-        % (VERSION, body.name, r['origin'][0], r['origin'][1], r['origin'][2],
+    comp, occ = target_component(app)
+    body = build_cylinder(comp, r['p0'], r['p1'], r['radius_cm'], body_name(r), occ)
+    log('%s  %s in %s  world origin %.4f %.4f %.4f  dir %.4f %.4f %.4f'
+        % (VERSION, body.name, comp.name,
+           r['origin'][0], r['origin'][1], r['origin'][2],
            r['direction'][0], r['direction'][1], r['direction'][2]))
     return body
 
@@ -1162,6 +1350,7 @@ def _selftest(des):
                  fit['max_dev'] > 0.05 * fit['radius'],
                  'worst %.3f mm on r %.3f mm' % (fit['max_dev'] * CM,
                                                  fit['radius'] * CM))
+        _selftest_moved(des, note)
     except Exception:
         note('the self-test ran to the end', False,
              short_error(traceback.format_exc()))
@@ -1170,6 +1359,293 @@ def _selftest(des):
     return {'passed': sum(1 for r in results if r['ok']),
             'failed': sum(1 for r in results if not r['ok']),
             'checks': results}
+
+
+def _matrix(deg, axis, move):
+    m = adsk.core.Matrix3D.create()
+    m.setToRotation(math.radians(deg), _vec(axis), _pt((0.0, 0.0, 0.0)))
+    m.translation = _vec(move)
+    return m
+
+
+def _through(p, *mats):
+    """p carried through the matrices, innermost first."""
+    q = _pt(p)
+    for m in mats:
+        q.transformBy(m)
+    return _v(q)
+
+
+def _off_axis(body, p):
+    """How far the world point p is from the axis of body's cylindrical face, and
+    the centre of its bounding box (both read in the body's assembly context)."""
+    face = next(f for f in body.faces if adsk.core.Cylinder.cast(f.geometry))
+    cyl = adsk.core.Cylinder.cast(face.geometry)
+    a = ac_fit.unit(_v(cyl.axis))
+    d = ac_fit.sub(p, _v(cyl.origin))
+    perp = ac_fit.sub(d, ac_fit.scale(a, sum(x * y for x, y in zip(d, a))))
+    bb = body.boundingBox
+    return ac_fit.length(perp), _midpoint(_v(bb.minPoint), _v(bb.maxPoint))
+
+
+def _selftest_moved(des, note):
+    """Picks inside a sub-component whose occurrence is rotated and moved, the way
+    a plate gets positioned on a bone. Everything must come out where it is on
+    screen, whatever component the cylinder is built in."""
+    root = des.rootComponent
+    tbm = adsk.fusion.TemporaryBRepManager.get()
+    m1 = _matrix(30.0, (1.0, 2.0, 0.5), (7.0, -4.0, 3.0))
+    occ = root.occurrences.addNewComponent(m1)
+    sub = occ.component
+    sub.name = 'ac_selftest_moved'
+
+    # a two-point axis from a sketch, as a parametric plate builder makes them
+    a_n, b_n = (1.0, 2.0, -3.0), (1.5, 2.5, 1.0)
+    sk = sub.sketches.add(sub.xYConstructionPlane)
+    sp = [sk.sketchPoints.add(sk.modelToSketchSpace(_pt(p))) for p in (a_n, b_n)]
+    ai = sub.constructionAxes.createInput()
+    ai.setByTwoPoints(sp[0], sp[1])
+    ax = sub.constructionAxes.add(ai)
+
+    obb = adsk.core.OrientedBoundingBox3D.create(
+        _pt((0.0, 0.0, 0.0)), _vec((1.0, 0.0, 0.0)), _vec((0.0, 1.0, 0.0)),
+        2.0, 2.0, 4.0)
+    box = _add_body(sub, tbm.createBox(obb), 'ac_selftest_moved_box')
+    bore = _add_body(sub, tbm.createCylinderOrCone(
+        _pt((-3.0, 0.0, -1.0)), 0.5, _pt((-3.0, 0.0, 2.0)), 0.5),
+        'ac_selftest_moved_bore')
+
+    # one level deeper: a component inside the moved one, itself moved. Built
+    # BEFORE the move below - adding a component reverts an uncaptured move too
+    m3 = _matrix(70.0, (0.0, 1.0, 1.0), (2.0, 1.0, -6.0))
+    occ3 = sub.occurrences.addNewComponent(m3)
+    sub3 = occ3.component
+    sub3.name = 'ac_selftest_nested'
+    sk3 = sub3.sketches.add(sub3.xYConstructionPlane)
+    sp3 = [sk3.sketchPoints.add(sk3.modelToSketchSpace(_pt(p))) for p in (a_n, b_n)]
+    ai = sub3.constructionAxes.createInput()
+    ai.setByTwoPoints(sp3[0], sp3[1])
+    ax3 = sub3.constructionAxes.add(ai)
+    # and an axis threading the box, z -2..2, for the no-extent fallback
+    spb = [sk.sketchPoints.add(sk.modelToSketchSpace(_pt(p)))
+           for p in ((0.2, 0.1, -5.0), (0.3, 0.2, 5.0))]
+    ai = sub.constructionAxes.createInput()
+    ai.setByTwoPoints(spb[0], spb[1])
+    axb = sub.constructionAxes.add(ai)
+
+    # then the occurrence is moved again, as a drag in the canvas would
+    m = _matrix(-50.0, (0.3, -1.0, 0.8), (-12.0, 5.0, 9.0))
+    occ.transform2 = m
+    pending = des.snapshots.hasPendingSnapshot
+    note('the moved occurrence reports the new transform',
+         occ.transform2.isEqualTo(m), 'pending capture: %s' % pending)
+    # what a new feature does to an uncaptured move when nobody captures it
+    _add_body(root, tbm.createBox(adsk.core.OrientedBoundingBox3D.create(
+        _pt((40.0, 0.0, 0.0)), _vec((1.0, 0.0, 0.0)), _vec((0.0, 1.0, 0.0)),
+        1.0, 1.0, 1.0)), 'ac_selftest_uncaptured')
+    kept = occ.transform2.isEqualTo(m)
+    note('(info) a feature added over an uncaptured move', True,
+         'move %s, still pending: %s' % ('kept' if kept else 'REVERTED',
+                                          des.snapshots.hasPendingSnapshot))
+    if not occ.transform2.isEqualTo(m):
+        occ.transform2 = m
+
+    want_mid = _through(_midpoint(a_n, b_n), m)
+    want_dir = ac_fit.unit(ac_fit.sub(_through(b_n, m), _through(a_n, m)))
+    ax_p = ax.createForAssemblyContext(occ)
+    for label, ent in (('picked from the root', ax_p), ('native', ax)):
+        r = resolve(_fake_inputs('entity', [ent]))
+        note('two-point axis %s: origin is the world midpoint of its points'
+             % label, vclose3(r['origin'], want_mid, 1e-6),
+             '%s, %s vs %s cm' % (r['origin_what'], r['origin'], want_mid))
+        note('two-point axis %s: direction is the world direction' % label,
+             abs(abs(sum(x * y for x, y in zip(r['direction'], want_dir)))
+                 - 1.0) < 1e-9, r['direction'])
+
+    r = resolve(_fake_inputs('entity', [ax_p]))
+    cyl = build_cylinder(root, r['p0'], r['p1'], r['radius_cm'],
+                         'ac_selftest_moved_cyl_root')
+    off, centre = _off_axis(cyl, want_mid)
+    note('built in the root, the cylinder runs along the axis on screen',
+         off < 1e-6 and vclose3(centre, want_mid, 1e-6),
+         'axis %.2e mm off, centre %s cm' % (off * CM, centre))
+    cyl = build_cylinder(sub, r['p0'], r['p1'], r['radius_cm'],
+                         'ac_selftest_moved_cyl_sub', occ)
+    off, centre = _off_axis(cyl.createForAssemblyContext(occ), want_mid)
+    note('built in the moved component, it lands in the same place',
+         off < 1e-6 and vclose3(centre, want_mid, 1e-6),
+         'axis %.2e mm off, centre %s cm' % (off * CM, centre))
+
+    # faces of the moved box: meshes, centroids and evaluators in the world too
+    top = next(f for f in box.faces if adsk.core.Plane.cast(f.geometry)
+               and adsk.core.Plane.cast(f.geometry).normal.z > 0.999)
+    r = resolve(_fake_inputs('fit', [top.createForAssemblyContext(occ)]))
+    want_top = _through((0.0, 0.0, 2.0), m)
+    want_n = ac_fit.unit(ac_fit.sub(_through((0.0, 0.0, 1.0), m),
+                                    _through((0.0, 0.0, 0.0), m)))
+    note('fit mode on a moved face: origin is the face centre on screen',
+         vclose3(r['origin'], want_top, 1e-6),
+         '%s vs %s cm' % (r['origin'], want_top))
+    note('fit mode on a moved face: the normal is the world normal',
+         abs(abs(sum(x * y for x, y in zip(r['direction'], want_n))) - 1.0)
+         < 1e-9, '%s, rms %.2e mm' % (r['direction'], r['plane']['rms'] * CM))
+
+    edge = next(e for e in box.edges if adsk.core.Line3D.cast(e.geometry))
+    e_n = edge.geometry
+    want_e = _through(_midpoint(_v(edge.startVertex.geometry),
+                                _v(edge.endVertex.geometry)), m)
+    want_ed = ac_fit.unit(ac_fit.sub(_through(_v(e_n.endPoint), m),
+                                     _through(_v(e_n.startPoint), m)))
+    r = resolve(_fake_inputs('entity', [edge.createForAssemblyContext(occ)]))
+    note('a straight edge of the moved box: midpoint and direction on screen',
+         vclose3(r['origin'], want_e, 1e-6)
+         and abs(abs(sum(x * y for x, y in zip(r['direction'], want_ed))) - 1.0)
+         < 1e-9, '%s vs %s cm' % (r['origin'], want_e))
+
+    side = next(f for f in bore.faces if adsk.core.Cylinder.cast(f.geometry))
+    want_c = _through((-3.0, 0.0, 0.5), m)
+    for mode in ('cylface', 'cylfit'):
+        r = resolve(_fake_inputs(mode, [side.createForAssemblyContext(occ)]))
+        note('%s on a moved face: the axis midpoint is where it is on screen'
+             % mode, vclose3(r['origin'], want_c, 1e-5),
+             '%s vs %s cm' % (r['origin'], want_c))
+
+    got = through_own_bodies(axb.createForAssemblyContext(occ))
+    note('an axis with no extent takes the middle of the body it runs through',
+         got is not None and vclose3(got[0], (0.25, 0.15, 0.0), 1e-3),
+         got)
+
+    # one level deeper (built before the move, see above)
+    occ3_w = root.allOccurrencesByComponent(sub3).item(0)
+    want3 = _through(_midpoint(a_n, b_n), m3, m)
+    for label, ent in (('picked from the root', ax3.createForAssemblyContext(occ3_w)),
+                       ('native', ax3)):
+        r = resolve(_fake_inputs('entity', [ent]))
+        note('nested two-point axis %s: origin is the world midpoint' % label,
+             vclose3(r['origin'], want3, 1e-6),
+             '%s vs %s cm' % (r['origin'], want3))
+    cyl = build_cylinder(sub3, r['p0'], r['p1'], r['radius_cm'],
+                         'ac_selftest_nested_cyl', occ3_w)
+    off, centre = _off_axis(cyl.createForAssemblyContext(occ3_w), want3)
+    note('built in the nested component, it lands in the same place',
+         off < 1e-6 and vclose3(centre, want3, 1e-6),
+         'axis %.2e mm off, centre %s cm' % (off * CM, centre))
+    note('after all that the moved component is still where it was moved to',
+         occ.transform2.isEqualTo(m),
+         'still waiting for Capture Position: %s'
+         % des.snapshots.hasPendingSnapshot)
+
+
+def dev_occurrences(app, job):
+    """Read-only: where the active document's components sit, whether a move is
+    waiting for Capture Position, and named axes read the way the dialog would."""
+    des = adsk.fusion.Design.cast(app.activeProduct)
+    root = des.rootComponent
+    out = {'document': app.activeDocument.name,
+           'pending_capture': des.snapshots.hasPendingSnapshot,
+           'occurrences': [[o.fullPathName, [round(v, 6) for v in o.transform2.asArray()]]
+                           for o in root.allOccurrences],
+           'axes': {}}
+    names = set(job.get('axes', []))
+    for o in root.allOccurrences:
+        for ax in o.component.constructionAxes:
+            if ax.name in names:
+                p = ax.createForAssemblyContext(o)
+                mid, what = axis_midpoint(p)
+                d, _w = direction_from_entity(p)
+                try:
+                    dt = ax.definition.objectType if ax.definition else None
+                except Exception as exc:
+                    dt = 'raises: %s' % exc
+                out['axes'][o.fullPathName + '/' + ax.name] = {
+                    'definition': dt, 'component': o.component.name,
+                    'native_origin_mm': [round(v * CM, 4) for v in
+                                         _v(ax.geometry.origin)],
+                    'world_origin_mm': [round(v * CM, 4) for v in mid],
+                    'world_dir': [round(v, 6) for v in d], 'origin_what': what}
+    return out
+
+
+def dev_probe_moved(app, job):
+    """Raw readings, native and through proxies, off a moved sub-component, with
+    the move captured and then pending. New document, closed unsaved."""
+    prev = app.activeDocument
+    doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
+    out = {}
+    try:
+        des = adsk.fusion.Design.cast(
+            doc.products.itemByProductType('DesignProductType'))
+        root = des.rootComponent
+        tbm = adsk.fusion.TemporaryBRepManager.get()
+        m1 = _matrix(30.0, (1.0, 2.0, 0.5), (7.0, -4.0, 3.0))
+        occ = root.occurrences.addNewComponent(m1)
+        sub = occ.component
+        sk = sub.sketches.add(sub.xYConstructionPlane)
+        sp = [sk.sketchPoints.add(sk.modelToSketchSpace(_pt(p)))
+              for p in ((1.0, 2.0, -3.0), (1.5, 2.5, 1.0))]
+        ai = sub.constructionAxes.createInput()
+        ai.setByTwoPoints(sp[0], sp[1])
+        ax = sub.constructionAxes.add(ai)
+        box = _add_body(sub, tbm.createBox(adsk.core.OrientedBoundingBox3D.create(
+            _pt((0.0, 0.0, 0.0)), _vec((1.0, 0.0, 0.0)), _vec((0.0, 1.0, 0.0)),
+            2.0, 2.0, 4.0)), 'probe_box')
+        m3 = _matrix(70.0, (0.0, 1.0, 1.0), (2.0, 1.0, -6.0))
+        occ3 = sub.occurrences.addNewComponent(m3)
+        sub3 = occ3.component
+        sk3 = sub3.sketches.add(sub3.xYConstructionPlane)
+        sp3 = sk3.sketchPoints.add(sk3.modelToSketchSpace(_pt((1.0, 2.0, -3.0))))
+
+        def mat(mx):
+            return list(mx.asArray())
+
+        def read(tag):
+            o = root.allOccurrencesByComponent(sub).item(0)
+            o3 = root.allOccurrencesByComponent(sub3).item(0)
+            axp = ax.createForAssemblyContext(o)
+            top = next(f for f in box.faces if adsk.core.Plane.cast(f.geometry)
+                       and adsk.core.Plane.cast(f.geometry).normal.z > 0.999)
+            topp = top.createForAssemblyContext(o)
+            bp = box.createForAssemblyContext(o)
+            ln = axp.geometry
+            pl = adsk.core.Plane.cast(topp.geometry)
+            tm = face_mesh(topp)
+            c = tm.nodeCoordinatesAsDouble
+            ok, prm = topp.evaluator.getParameterAtPoint(topp.pointOnFace)
+            out[tag] = {
+                'occ.transform2': mat(occ.transform2),
+                'o_world.transform2': mat(o.transform2),
+                'o3_world.transform2': mat(o3.transform2),
+                'occ3_native.transform2': mat(occ3.transform2),
+                'pending': des.snapshots.hasPendingSnapshot,
+                'axis_native': [_v(ax.geometry.origin), _v(ax.geometry.direction)],
+                'axis_proxy': [_v(ln.origin), _v(ln.direction)],
+                'sketchpt_native_world': _v(sp[0].worldGeometry),
+                'sketchpt_proxy_world': _v(sp[0].createForAssemblyContext(o).worldGeometry),
+                'sketchpt3_proxy_world': _v(sp3.createForAssemblyContext(o3).worldGeometry),
+                'top_centroid_proxy': _v(topp.centroid),
+                'top_pointOnFace_proxy': _v(topp.pointOnFace),
+                'top_plane_proxy': [_v(pl.origin), _v(pl.normal)],
+                'top_mesh_proxy_first': [c[0], c[1], c[2]],
+                'top_mesh_native_first': list(face_mesh(top).nodeCoordinatesAsDouble[:3]),
+                'top_eval_proxy': _v(topp.evaluator.getPointAtParameter(prm)[1]) if ok else None,
+                'box_bb_proxy': _v(bp.boundingBox.minPoint) + _v(bp.boundingBox.maxPoint),
+            }
+
+        read('captured_m1')
+        m = _matrix(-50.0, (0.3, -1.0, 0.8), (-12.0, 5.0, 9.0))
+        occ.transform2 = m
+        read('pending_m')
+        des.snapshots.add()
+        read('after_capture_m')
+        out['m1'] = mat(m1)
+        out['m'] = mat(m)
+        out['m3'] = mat(m3)
+    finally:
+        if not job.get('keep'):
+            doc.close(False)
+            if prev:
+                prev.activate()
+    return out
 
 
 def dev_timeline(app, job):
@@ -1219,6 +1695,8 @@ def dev_drop_features(app, job):
 DEV_COMMANDS = {
     'drop_features': dev_drop_features,
     'timeline': dev_timeline,
+    'probe_moved': dev_probe_moved,
+    'occurrences': dev_occurrences,
     'ping': dev_ping,
     'fit': dev_fit,
     'make': dev_make,
